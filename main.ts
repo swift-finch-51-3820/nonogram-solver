@@ -1,8 +1,9 @@
 // Nonogram solver: exact line solving by a finite-automaton DP over each line's clue,
-// constraint propagation between rows and columns to a fixed point, then depth-first
-// search (branching on the most constrained line) with propagation at every node.
-// All limits are deterministic work quotas (search nodes), never the clock, so two
-// runs of this program on the same input produce byte-identical output.
+// constraint propagation between rows and columns, probing (each undecided cell tried
+// both ways on a copy; a value that contradicts is ruled out, and cells both trials
+// settle the same way are fixed), and depth-first search with probing at every node.
+// All limits are deterministic work quotas counted in line solves, never the clock,
+// so two runs on the same input produce byte-identical output.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -28,6 +29,7 @@ let scrF = new Int32Array(0); // forward reachable states, (L+1) x S
 let scrB = new Int32Array(0); // backward reachable states, (L+1) x S
 let scrFillNext = new Int32Array(0);
 let scrEmptyNext = new Int32Array(0);
+let scrBase = new Int32Array(0);
 
 /**
  * Solve one line exactly. `line` holds the current cell values (length L),
@@ -40,7 +42,9 @@ function solveLine(line, clue, out) {
   // State ids: id(j, r) = base[j] + r, where base[j] counts the states of the
   // blocks before j (each block j owns clue[j] + 1 states: r = 0..clue[j]).
   // One extra state, id(k, 0), sits after the last block.
-  const base = new Int32Array(k + 1);
+  if (scrBase.length < k + 1) scrBase = new Int32Array(k + 1);
+  const base = scrBase;
+  base[0] = 0;
   for (let j = 0; j < k; j++) base[j + 1] = base[j] + clue[j] + 1;
   const S = base[k] + 1;
   const need = (L + 1) * S;
@@ -139,15 +143,48 @@ function solveLine(line, clue, out) {
 }
 
 // ---------------------------------------------------------------------------
-// Propagation: solve dirty rows and columns until a fixed point. Returns
-// 'solved', 'stuck' or 'contradiction'; mutates `grid`.
+// Propagation: solve dirty rows and columns until a fixed point. `budget`
+// (optional) counts line solves in budget.used; when it runs out, propagation
+// stops early with status 'stuck' and budget.over set. Returns 'solved',
+// 'stuck' or 'contradiction'; mutates `grid`.
+//
+// Line solves are memoized by content: probing trials re-ask the same lines
+// over and over, and solveLine is a pure function of (line, clue). The cache
+// key is the line index (rows and columns numbered separately) plus an FNV
+// hash of the line's cells; a hit still counts as one line solve for the
+// budget, it is just cheaper in wall time.
 
-function propagate(p, grid, rowDirty, colDirty) {
+const lineCache = new Map();
+function solveLineCached(line, clue, out, keyBase) {
+  let h = (keyBase * 2654435761) >>> 0;
+  for (let i = 0; i < line.length; i++) {
+    h ^= line[i] + 1;
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const key = keyBase * 4294967296 + h;
+  const hit = lineCache.get(key);
+  if (hit !== undefined) {
+    let same = hit.src.length === line.length;
+    for (let i = 0; same && i < line.length; i++) {
+      if (hit.src[i] !== line[i]) same = false;
+    }
+    if (same) {
+      if (hit.out === null) return false;
+      out.set(hit.out);
+      return true;
+    }
+  }
+  const ok = solveLine(line, clue, out);
+  if (lineCache.size > 60000) lineCache.clear();
+  lineCache.set(key, { src: line.slice(0, line.length), out: ok ? out.slice(0, line.length) : null });
+  return ok;
+}
+
+function propagate(p, grid, rowDirty, colDirty, budget) {
   const W = p.width;
   const H = p.height;
   const line = new Int8Array(Math.max(W, H));
   const out = new Int8Array(Math.max(W, H));
-  let anyUnknown = false;
   for (;;) {
     let changed = false;
     for (let y = 0; y < H; y++) {
@@ -159,7 +196,14 @@ function propagate(p, grid, rowDirty, colDirty) {
         if (line[x] === UNKNOWN) open++;
       }
       if (open === 0) continue;
-      if (!solveLine(line.subarray(0, W), p.rows[y], out)) return 'contradiction';
+      if (budget !== null) {
+        if (budget.used >= budget.limit) {
+          budget.over = true;
+          return 'stuck';
+        }
+        budget.used++;
+      }
+      if (!solveLineCached(line.subarray(0, W), p.rows[y], out, y + 1)) return 'contradiction';
       for (let x = 0; x < W; x++) {
         if (out[x] !== line[x]) {
           grid[y * W + x] = out[x];
@@ -177,7 +221,14 @@ function propagate(p, grid, rowDirty, colDirty) {
         if (line[y] === UNKNOWN) open++;
       }
       if (open === 0) continue;
-      if (!solveLine(line.subarray(0, H), p.cols[x], out)) return 'contradiction';
+      if (budget !== null) {
+        if (budget.used >= budget.limit) {
+          budget.over = true;
+          return 'stuck';
+        }
+        budget.used++;
+      }
+      if (!solveLineCached(line.subarray(0, H), p.cols[x], out, -(x + 1))) return 'contradiction';
       for (let y = 0; y < H; y++) {
         if (out[y] !== line[y]) {
           grid[y * W + x] = out[y];
@@ -188,29 +239,132 @@ function propagate(p, grid, rowDirty, colDirty) {
     }
     if (!changed) break;
   }
-  anyUnknown = false;
   for (let i = 0; i < grid.length; i++) {
-    if (grid[i] === UNKNOWN) {
-      anyUnknown = true;
-      break;
-    }
+    if (grid[i] === UNKNOWN) return 'stuck';
   }
-  return anyUnknown ? 'stuck' : 'solved';
+  // No unknown cell left, but a line that filled up was skipped above, so
+  // 'solved' still has to be earned: every line must match its clue.
+  return verify(p, grid) ? 'solved' : 'contradiction';
+}
+
+function propagateAll(p, grid, budget) {
+  const dr = new Uint8Array(p.height).fill(1);
+  const dc = new Uint8Array(p.width).fill(1);
+  return propagate(p, grid, dr, dc, budget);
+}
+
+/**
+ * Line solving with one cell set, on a copy: the copy and its status. The
+ * trial's own propagation is capped at `trialLimit` line solves: a capped
+ * trial is only 'stuck', never wrong — every cell it settles is a sound
+ * deduction from the assumption, and a contradiction it finds is real.
+ * The trial's spending is charged to the shared `budget`.
+ */
+function trial(p, grid, cell, value, budget, trialLimit) {
+  const g = grid.slice();
+  g[cell] = value;
+  const dr = new Uint8Array(p.height);
+  const dc = new Uint8Array(p.width);
+  dr[(cell / p.width) | 0] = 1;
+  dc[cell % p.width] = 1;
+  const mini = { used: 0, limit: trialLimit, over: false };
+  const status = propagate(p, g, dr, dc, mini);
+  budget.used += mini.used;
+  if (budget.used >= budget.limit) budget.over = true;
+  return { grid: g, status };
 }
 
 // ---------------------------------------------------------------------------
-// Search: depth-first, propagation at every node, branching on the first
-// unknown cell of the row or column with the fewest unknown cells. `quota`
-// bounds the number of branch nodes; `best` remembers the most-determined
-// grid seen, as the fallback answer if the quota runs out.
+// Probing: propagate, then try each undecided cell both ways on copies. A
+// value whose trial contradicts is ruled out (the other trial's grid is
+// adopted); cells both trials settle identically are fixed. Passes repeat
+// while anything moves. Mutates `grid`; returns 'solved', 'stuck' or
+// 'contradiction'. Trials are capped per pass, most-constrained lines first.
 
-function search(p, grid, quota, best) {
+function probe(p, grid, budget, capCells) {
   const W = p.width;
   const H = p.height;
-  const visit = (g, rowDirty, colDirty) => {
-    const status = propagate(p, g, rowDirty, colDirty);
-    if (status === 'contradiction') return null;
-    // Count unknowns and find the most constrained line in the same scan.
+  let status = propagateAll(p, grid, budget);
+  if (status !== 'stuck' || budget.over) return status;
+  // Order cells by the tighter of their row/column unknown counts.
+  const rowOpen = new Int32Array(H);
+  const colOpen = new Int32Array(W);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (grid[y * W + x] === UNKNOWN) {
+        rowOpen[y]++;
+        colOpen[x]++;
+      }
+    }
+  }
+  const cells = [];
+  for (let i = 0; i < grid.length; i++) {
+    if (grid[i] === UNKNOWN) cells.push(i);
+  }
+  cells.sort((a, b) => {
+    const ka = Math.min(rowOpen[(a / W) | 0], colOpen[a % W]);
+    const kb = Math.min(rowOpen[(b / W) | 0], colOpen[b % W]);
+    return ka - kb || a - b;
+  });
+  const cap = Math.min(cells.length, capCells);
+  for (let moved = true; moved; ) {
+    moved = false;
+    for (let n = 0; n < cap; n++) {
+      const cell = cells[n];
+      if (grid[cell] !== UNKNOWN) continue;
+      const a = trial(p, grid, cell, FILLED, budget, 64);
+      if (budget.over) return 'stuck';
+      if (a.status === 'solved') {
+        grid.set(a.grid);
+        return 'solved';
+      }
+      const b = trial(p, grid, cell, EMPTY, budget, 64);
+      if (budget.over) return 'stuck';
+      if (b.status === 'solved' && a.status === 'contradiction') {
+        grid.set(b.grid);
+        return 'solved';
+      }
+      if (a.status === 'contradiction' && b.status === 'contradiction') return 'contradiction';
+      let changed = false;
+      if (a.status === 'contradiction') {
+        grid.set(b.grid);
+        changed = true;
+      } else if (b.status === 'contradiction') {
+        grid.set(a.grid);
+        changed = true;
+      } else {
+        for (let i = 0; i < grid.length; i++) {
+          if (grid[i] === UNKNOWN && a.grid[i] !== UNKNOWN && a.grid[i] === b.grid[i]) {
+            grid[i] = a.grid[i];
+            changed = true;
+          }
+        }
+        if (changed) {
+          status = propagateAll(p, grid, budget);
+          if (status !== 'stuck' || budget.over) return status;
+        }
+      }
+      if (changed) moved = true;
+    }
+  }
+  return 'stuck';
+}
+
+// ---------------------------------------------------------------------------
+// Search: depth-first, probing at every node, branching on the first unknown
+// cell of the row or column with the fewest unknown cells. `best` remembers
+// the most-determined grid seen, as the fallback answer if the budget runs
+// out.
+
+function search(p, grid, budget, best) {
+  const W = p.width;
+  const H = p.height;
+  const capCells = p.width * p.height > 2500 ? 300 : 900;
+  const visit = (g, depth) => {
+    // Probing is powerful but dear; below the first few levels plain
+    // propagation carries the search.
+    const status = depth <= 3 ? probe(p, g, budget, capCells) : propagateAll(p, g, budget);
+    if (status === 'contradiction' || budget.over) return null;
     let unknowns = 0;
     let branchCell = -1;
     let branchOpen = Infinity;
@@ -248,26 +402,16 @@ function search(p, grid, quota, best) {
       best.grid.set(g);
     }
     if (status === 'solved') return g;
-    if (quota.nodes <= 0) return null;
-    quota.nodes--;
-    const bx = branchCell % W;
-    const by = (branchCell / W) | 0;
     for (const v of [FILLED, EMPTY]) {
       const child = g.slice();
       child[branchCell] = v;
-      const dr = new Uint8Array(H);
-      const dc = new Uint8Array(W);
-      dr[by] = 1;
-      dc[bx] = 1;
-      const found = visit(child, dr, dc);
+      const found = visit(child, depth + 1);
       if (found !== null) return found;
-      if (quota.nodes <= 0) return null;
+      if (budget.over) return null;
     }
     return null;
   };
-  const dr = new Uint8Array(H).fill(1);
-  const dc = new Uint8Array(W).fill(1);
-  return visit(grid, dr, dc);
+  return visit(grid, 0);
 }
 
 /** Whether a fully determined grid satisfies every clue. */
@@ -312,26 +456,39 @@ function readPuzzle(text) {
   };
 }
 
-function solvePuzzle(p, globalQuota) {
+function solvePuzzle(p, globalBudget) {
   const area = p.width * p.height;
-  // Per-puzzle node quota grows with the grid; the shared quota keeps the
-  // whole set bounded even if several puzzles turn out hard.
-  const own = area <= 900 ? 4000 : area <= 2500 ? 12000 : 30000;
-  const quota = { nodes: Math.min(own, Math.max(globalQuota.nodes, 0)) };
-  const spentBefore = quota.nodes;
-  const best = { grid: new Int8Array(area), unknowns: Infinity };
-  const solved = search(p, new Int8Array(area), quota, best);
-  globalQuota.nodes -= spentBefore - quota.nodes;
+  // Per-puzzle line-solve budget grows with the grid; the shared budget
+  // keeps the whole set bounded even if several puzzles turn out hard.
+  const own = area <= 900 ? 50000 : area <= 2500 ? 300000 : 600000;
+  const budget = { used: 0, limit: Math.min(own, globalBudget.limit - globalBudget.used), over: false };
+  if (budget.limit < 0) budget.limit = 0;
+  const grid = new Int8Array(area);
+  const status = propagateAll(p, grid, budget);
+  let solved = null;
+  if (status === 'solved') solved = grid;
+  else if (status === 'stuck' && !budget.over) {
+    const best = { grid: grid.slice(), unknowns: Infinity };
+    let count = 0;
+    for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) count++;
+    best.unknowns = count;
+    solved = search(p, grid, budget, best);
+    if (solved === null) {
+      globalBudget.used += budget.used;
+      return best.grid; // partial progress; unknown cells are written empty
+    }
+  }
+  globalBudget.used += budget.used;
   if (solved !== null && verify(p, solved)) return solved;
-  return best.grid; // partial progress; unknown cells are written empty
+  return grid;
 }
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const globalQuota = { nodes: 120000 };
+const globalBudget = { used: 0, limit: 3000000 };
 for (const id of readdirSync(I).sort()) {
   const p = readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const grid = solvePuzzle(p, globalQuota);
+  const grid = solvePuzzle(p, globalBudget);
   const rows = [];
   for (let y = 0; y < p.height; y++) {
     let row = '';

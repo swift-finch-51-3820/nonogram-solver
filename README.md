@@ -10,14 +10,18 @@ How it solves:
 - **Exact line solving.** Each row and column is solved on its own by a
   finite-automaton dynamic program over the line's clue: forward and backward
   reachability over (block, run-length) states yields every cell that all
-  consistent placements agree on.
+  consistent placements agree on. Line solves are memoized by content, since
+  the search re-asks the same lines many times.
 - **Propagation.** Rows and columns are re-solved whenever a crossing line
   changes, until a fixed point.
-- **Search.** If propagation stalls, depth-first search branches on the first
-  unknown cell of the row or column with the fewest unknowns, propagating at
-  every node.
+- **Probing.** Each undecided cell is tried both ways on a copy, with a small
+  per-trial propagation cap; a value that contradicts is ruled out, and cells
+  both trials settle the same way are fixed.
+- **Search.** Depth-first, branching on the first unknown cell of the row or
+  column with the fewest unknowns, probing near the root and propagating
+  below it.
 
-Search is bounded by deterministic node quotas (per puzzle, scaled by grid
-area, plus one shared quota for the set) — never by the clock — so repeated
-runs produce byte-identical output. If a quota runs out, the most-determined
-grid found is written instead, unknowns empty.
+All limits are deterministic work quotas counted in line solves (per puzzle,
+scaled by grid area, plus one shared quota for the set) — never the clock —
+so repeated runs produce byte-identical output. If a quota runs out, the
+most-determined grid found is written instead, unknowns empty.
